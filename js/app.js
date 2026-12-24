@@ -62,7 +62,7 @@ convertButton.addEventListener("click", async () => {
     const message =
       error instanceof ConversionError
         ? error.message
-        : "Conversion failed. Try another unencrypted text PDF.";
+        : "Conversion failed. Try another unencrypted PDF with extractable text.";
     setStatus(message, "error");
   } finally {
     convertButton.disabled = !selectedFile;

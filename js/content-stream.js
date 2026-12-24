@@ -226,13 +226,56 @@ function operandCountFor(tokens, operatorIndex) {
   return operatorIndex - 1 - i;
 }
 
-export function hideTextPaint(bytes) {
+function resourceName(token) {
+  if (!token || token.type !== "name") return "";
+  return token.value.replace(/^\//, "");
+}
+
+export function collectPaintedResources(bytes) {
+  const tokens = tokenizeContentStream(bytes);
+  const events = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i].type !== "keyword") continue;
+    if (tokens[i].value === "Tf") {
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (tokens[j].type === "name") {
+          events.push({ type: "font", name: resourceName(tokens[j]) });
+          break;
+        }
+        if (tokens[j].type === "keyword") break;
+      }
+    } else if (tokens[i].value === "Do") {
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (tokens[j].type === "name") {
+          events.push({ type: "xobject", name: resourceName(tokens[j]) });
+          break;
+        }
+        if (tokens[j].type === "keyword") break;
+      }
+    }
+  }
+  return events;
+}
+
+export function hideTextPaint(bytes, keepFont = () => false) {
   const tokens = tokenizeContentStream(bytes);
   const drop = new Array(tokens.length).fill(false);
+  let currentFont = "";
 
   for (let i = 0; i < tokens.length; i += 1) {
     if (tokens[i].type !== "keyword") continue;
+    if (tokens[i].value === "Tf") {
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (tokens[j].type === "name") {
+          currentFont = resourceName(tokens[j]);
+          break;
+        }
+        if (tokens[j].type === "keyword") break;
+      }
+      continue;
+    }
     if (!TEXT_SHOW_OPERANDS[tokens[i].value]) continue;
+    if (keepFont(currentFont)) continue;
     const operandTokens = operandCountFor(tokens, i);
     drop[i] = true;
     for (let j = 1; j <= operandTokens; j += 1) drop[i - j] = true;
