@@ -1,4 +1,4 @@
-import { hideTextPaint } from "./content-stream.js";
+import { collectPaintedResources, hideTextPaint } from "./content-stream.js";
 import {
   intersectionCodePoints,
   readFontCodePoints,
@@ -10,10 +10,6 @@ const FONT_FILES = {
   italic: "./fonts/OpenDyslexic-Italic.otf",
   boldItalic: "./fonts/OpenDyslexic-BoldItalic.otf",
 };
-
-const LATIN_CHAR = /[\u0000-\u024F\u1E00-\u1EFF\u2C60-\u2C7F\uA720-\uA7FF]/;
-const ALLOWED_EXTRA =
-  /[\s\u00A0\u2000-\u206F\u20A0-\u20CF\u2100-\u214F\u2190-\u21FF\u2200-\u22FF]/;
 
 export class ConversionError extends Error {
   constructor(code, message) {
@@ -101,11 +97,115 @@ function cloneStreamWithBytes(PDFLib, pdfDoc, stream, bytes) {
   return next;
 }
 
+function asDict(PDFLib, pdfDoc, value) {
+  if (!value) return null;
+  if (value instanceof PDFLib.PDFDict) return value;
+  const resolved = pdfDoc.context.lookup(value);
+  return resolved instanceof PDFLib.PDFDict ? resolved : null;
+}
+
+function decodePdfName(value) {
+  if (!value) return "";
+  if (typeof value.decodeText === "function") return value.decodeText();
+  return String(value).replace(/^\//, "");
+}
+
+function readBaseFont(PDFLib, pdfDoc, fontObj) {
+  const dict = asDict(PDFLib, pdfDoc, fontObj?.dict ? fontObj : fontObj);
+  const fontDict = fontObj?.dict instanceof PDFLib.PDFDict ? fontObj.dict : dict;
+  if (!fontDict) return "";
+  const base = lookup(PDFLib, fontDict, "BaseFont");
+  if (base) return decodePdfName(base);
+  const descendants = lookup(PDFLib, fontDict, "DescendantFonts");
+  const list =
+    descendants instanceof PDFLib.PDFArray
+      ? descendants
+      : pdfDoc.context.lookup(descendants);
+  if (list && typeof list.get === "function" && list.size() > 0) {
+    const child = pdfDoc.context.lookup(list.get(0)) || list.get(0);
+    return readBaseFont(PDFLib, pdfDoc, child);
+  }
+  return "";
+}
+
+function fontDictFromResources(PDFLib, pdfDoc, resources) {
+  const dict = asDict(PDFLib, pdfDoc, resources);
+  if (!dict) return null;
+  return asDict(PDFLib, pdfDoc, lookup(PDFLib, dict, "Font"));
+}
+
+function baseFontForResource(PDFLib, pdfDoc, resources, fontKey) {
+  const fonts = fontDictFromResources(PDFLib, pdfDoc, resources);
+  if (!fonts || !fontKey) return "";
+  const entry = fonts.lookup(PDFLib.PDFName.of(fontKey));
+  const resolved = entry instanceof PDFLib.PDFRef ? pdfDoc.context.lookup(entry) : entry;
+  return readBaseFont(PDFLib, pdfDoc, resolved);
+}
+
+function xobjectFromResources(PDFLib, pdfDoc, resources, name) {
+  const dict = asDict(PDFLib, pdfDoc, resources);
+  if (!dict) return null;
+  const xobjects = asDict(PDFLib, pdfDoc, lookup(PDFLib, dict, "XObject"));
+  if (!xobjects) return null;
+  const entry = xobjects.lookup(PDFLib.PDFName.of(name));
+  return entry instanceof PDFLib.PDFRef ? pdfDoc.context.lookup(entry) : entry;
+}
+
+function isMathFont(baseFont) {
+  const name = String(baseFont || "").toUpperCase();
+  return /(?:^|[^A-Z])(CMMI|CMSY|CMEX|CMMIB|CMBSY|MSAM|MSBM|LASY|RSFS|STMARY|WASY)|TEX-?VECT|SYMBOL|DINGBAT/.test(
+    name
+  );
+}
+
+function styleFromBaseFont(baseFont) {
+  const name = String(baseFont || "");
+  const bold = /bold|black|heavy|demi|CMBX|CMBXTI/i.test(name);
+  const italic = /italic|oblique|slant|CMTI|CMBXTI|CMSL|CMMI/i.test(name);
+  if (bold && italic) return "boldItalic";
+  if (bold) return "bold";
+  if (italic) return "italic";
+  return "regular";
+}
+
+function collectFontSequence(PDFLib, pdfDoc, resources, contentBytes, seen) {
+  const sequence = [];
+  const events = collectPaintedResources(contentBytes);
+  for (const event of events) {
+    if (event.type === "font") {
+      sequence.push({
+        resource: event.name,
+        baseFont: baseFontForResource(PDFLib, pdfDoc, resources, event.name),
+      });
+      continue;
+    }
+    const xobject = xobjectFromResources(PDFLib, pdfDoc, resources, event.name);
+    if (!xobject || seen.has(xobject)) continue;
+    const subtype = lookup(PDFLib, xobject.dict, "Subtype");
+    if (!subtype || subtype.toString() !== "/Form") continue;
+    seen.add(xobject);
+    const nestedResources = lookup(PDFLib, xobject.dict, "Resources") || resources;
+    sequence.push(
+      ...collectFontSequence(
+        PDFLib,
+        pdfDoc,
+        nestedResources,
+        decodeStream(PDFLib, xobject),
+        seen
+      )
+    );
+    seen.delete(xobject);
+  }
+  return sequence;
+}
+
+function pageContentBytes(PDFLib, pdfDoc, page) {
+  const contents = page.node.Contents() || page.node.get(PDFLib.PDFName.of("Contents"));
+  return concatBytes(collectContentStreams(PDFLib, pdfDoc, contents));
+}
+
 function processXObjects(PDFLib, pdfDoc, resources, seen) {
-  const dict =
-    resources instanceof PDFLib.PDFDict
-      ? resources
-      : pdfDoc.context.lookup(resources);
+  const dict = asDict(PDFLib, pdfDoc, resources);
   if (!dict) return;
   const xobjects = lookup(PDFLib, dict, "XObject");
   const xobjectDict =
@@ -120,23 +220,28 @@ function processXObjects(PDFLib, pdfDoc, resources, seen) {
     const subtype = lookup(PDFLib, stream.dict, "Subtype");
     const subtypeName = subtype && subtype.toString ? subtype.toString() : "";
     if (subtypeName !== "/Form") continue;
-    const hidden = hideTextPaint(decodeStream(PDFLib, stream));
+    const nested = lookup(PDFLib, stream.dict, "Resources") || resources;
+    const hidden = hideTextPaint(decodeStream(PDFLib, stream), (fontKey) =>
+      isMathFont(baseFontForResource(PDFLib, pdfDoc, nested, fontKey))
+    );
     const next = cloneStreamWithBytes(PDFLib, pdfDoc, stream, hidden);
     if (ref) pdfDoc.context.assign(ref, next);
-    const nested = lookup(PDFLib, stream.dict, "Resources");
     processXObjects(PDFLib, pdfDoc, nested, seen);
   }
 }
 
 function hidePageText(PDFLib, pdfDoc, page) {
+  const resources = page.node.Resources();
   const contents = page.node.Contents() || page.node.get(PDFLib.PDFName.of("Contents"));
   if (contents) {
     const streams = collectContentStreams(PDFLib, pdfDoc, contents);
-    const hidden = hideTextPaint(concatBytes(streams));
+    const hidden = hideTextPaint(concatBytes(streams), (fontKey) =>
+      isMathFont(baseFontForResource(PDFLib, pdfDoc, resources, fontKey))
+    );
     const newRef = pdfDoc.context.register(pdfDoc.context.flateStream(hidden));
     page.node.set(PDFLib.PDFName.of("Contents"), newRef);
   }
-  processXObjects(PDFLib, pdfDoc, page.node.Resources(), new Set());
+  processXObjects(PDFLib, pdfDoc, resources, new Set());
 }
 
 function pageHasImage(PDFLib, pdfDoc, page) {
@@ -156,13 +261,34 @@ function pageHasImage(PDFLib, pdfDoc, page) {
 
 function pickStyle(item, fontMeta) {
   const meta = fontMeta?.[item.fontName] || {};
+  if (meta.baseFont) return styleFromBaseFont(meta.baseFont);
   const family = `${meta.name || ""} ${meta.loadedName || ""} ${item.fontName || ""}`.toLowerCase();
   const bold = Boolean(meta.bold || meta.black) || /bold|black|heavy|demi/.test(family);
-  const italic = Boolean(meta.italic) || /italic|oblique/.test(family);
+  const italic = Boolean(meta.italic) || /italic|oblique|slant/.test(family);
   if (bold && italic) return "boldItalic";
   if (bold) return "bold";
   if (italic) return "italic";
   return "regular";
+}
+
+function mapPdfJsFonts(pdfjsLib, page, opList, fontSequence) {
+  const OPS = pdfjsLib.OPS;
+  const setFonts = [];
+  for (let i = 0; i < opList.fnArray.length; i += 1) {
+    if (opList.fnArray[i] === OPS.setFont) setFonts.push(opList.argsArray[i][0]);
+  }
+  const meta = {};
+  const limit = Math.min(setFonts.length, fontSequence.length);
+  for (let i = 0; i < limit; i += 1) {
+    const fontName = setFonts[i];
+    if (!fontName || meta[fontName]) continue;
+    meta[fontName] = {
+      baseFont: fontSequence[i].baseFont,
+      resource: fontSequence[i].resource,
+      keepOriginal: isMathFont(fontSequence[i].baseFont),
+    };
+  }
+  return meta;
 }
 
 function parseFillColor(args) {
@@ -280,7 +406,7 @@ function drawFittedText(PDFLib, page, font, text, metrics, fitted, color) {
   );
 }
 
-async function extractPages(pdfjsLib, bytes) {
+async function extractPages(pdfjsLib, bytes, PDFLib, pdfDoc) {
   const loadingTask = pdfjsLib.getDocument({
     data: bytes.slice(),
     cMapUrl: "./vendor/pdfjs/cmaps/",
@@ -311,7 +437,18 @@ async function extractPages(pdfjsLib, bytes) {
       disableNormalization: false,
     });
     const items = textContent.items.filter((item) => item && typeof item.str === "string");
-    const fontMeta = await readFontMeta(page, items);
+    const opList = await page.getOperatorList();
+    const pdfPage = pdfDoc.getPage(pageNumber - 1);
+    const fontSequence = collectFontSequence(
+      PDFLib,
+      pdfDoc,
+      pdfPage.node.Resources(),
+      pageContentBytes(PDFLib, pdfDoc, pdfPage),
+      new Set()
+    );
+    const mapped = mapPdfJsFonts(pdfjsLib, page, opList, fontSequence);
+    const fallback = await readFontMeta(page, items);
+    const fontMeta = { ...fallback, ...mapped };
     const colors = await readTextColors(pdfjsLib, page, items);
     pages.push({
       pageNumber,
@@ -349,9 +486,16 @@ export async function convertPdf(file, pdfjsLib, onProgress = () => {}) {
     throw new ConversionError("unreadable", "This file could not be read as a PDF.");
   }
 
-  const pages = await extractPages(pdfjsLib, bytes);
+  const pages = await extractPages(pdfjsLib, bytes, PDFLib, pdfDoc);
   const extracted = pages.flatMap((page) => page.items.map((item) => item.str)).join("");
   const visibleText = extracted.replace(/\s+/g, "");
+  const redrawText = pages
+    .flatMap((page) =>
+      page.items
+        .filter((item) => !page.fontMeta?.[item.fontName]?.keepOriginal)
+        .map((item) => item.str)
+    )
+    .join("");
 
   let hasImage = false;
   for (let i = 0; i < pdfDoc.getPageCount(); i += 1) {
@@ -383,22 +527,10 @@ export async function convertPdf(file, pdfjsLib, onProgress = () => {}) {
   );
 
   const missing = [];
-  const nonLatin = [];
-  for (const char of extracted) {
+  for (const char of redrawText) {
     if (/\s/.test(char)) continue;
     const code = char.codePointAt(0);
-    if (!(LATIN_CHAR.test(char) || ALLOWED_EXTRA.test(char))) {
-      nonLatin.push(char);
-      continue;
-    }
     if (!supported.has(code)) missing.push(char);
-  }
-  if (nonLatin.length) {
-    const sample = [...new Set(nonLatin)].slice(0, 8).join(" ");
-    throw new ConversionError(
-      "unsupported",
-      `This version only converts Latin text. Unsupported characters: ${sample}`
-    );
   }
   if (missing.length) {
     const sample = [...new Set(missing)].slice(0, 8).join(" ");
@@ -426,6 +558,7 @@ export async function convertPdf(file, pdfjsLib, onProgress = () => {}) {
     pages[i].items.forEach((item, itemIndex) => {
       const text = item.str;
       if (!text) return;
+      if (pages[i].fontMeta?.[item.fontName]?.keepOriginal) return;
       const font = fonts[pickStyle(item, pages[i].fontMeta)];
       const metrics = itemMetrics(item);
       const fitted = fitRun(font, text, metrics.fontSize, metrics.width);
