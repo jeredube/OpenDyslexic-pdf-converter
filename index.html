@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OpenDyslexic PDF converter</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./fonts/opendyslexic.css" />
+  </head>
+  <body>
+    <main>
+      <h1>OpenDyslexic PDF converter</h1>
+      <p>
+        Choose a PDF. Conversion runs in this Chrome tab. The file is not uploaded
+        to a server.
+      </p>
+      <p>
+        This version converts unencrypted PDFs that already contain extractable
+        Latin text. It keeps page size, images, and non-text drawing, hides the
+        original text painting, and draws OpenDyslexic at the original positions.
+      </p>
+      <p>
+        Fit policy: each text run keeps its original font size when the
+        OpenDyslexic text still fits in the original width. If it does not fit,
+        only that run is tightened or shrunk. Line breaks are not guaranteed to
+        stay identical.
+      </p>
+
+      <form id="upload-form" action="#" method="get">
+        <label class="file-label" for="pdf-file">Choose a PDF</label>
+        <input id="pdf-file" name="pdf" type="file" accept="application/pdf,.pdf" />
+        <p id="file-name">No file chosen</p>
+        <button id="convert" type="button" disabled>Convert</button>
+        <a id="download" hidden>Download converted PDF</a>
+      </form>
+
+      <p id="status" role="status">Choose a PDF to convert.</p>
+
+      <section>
+        <h2>What this version refuses</h2>
+        <ul>
+          <li>Encrypted or password-protected PDFs</li>
+          <li>Scanned or image-only PDFs</li>
+          <li>PDFs with no extractable text</li>
+          <li>Text with characters outside Latin, or missing from OpenDyslexic</li>
+        </ul>
+      </section>
+
+      <p class="license">
+        OpenDyslexic fonts are licensed under the
+        <a href="./OFL.txt">SIL Open Font License</a>. The fonts are not MIT
+        licensed.
+      </p>
+    </main>
+
+    <script src="./vendor/pdf-lib/pdf-lib.min.js"></script>
+    <script src="./vendor/fontkit/fontkit.umd.min.js"></script>
+    <script type="module" src="./js/app.js"></script>
+  </body>
+</html>
